@@ -44,11 +44,50 @@ public sealed class ProductInput
     public decimal? HeightCm { get; set; }
     public List<AttributeInput> Attributes { get; set; } = new();
     public List<VariantInput> Variants { get; set; } = new();
+
+    // Full copy of an item (including variants and attributes) so callers that
+    // only change a few fields never drop the rest.
+    public static ProductInput FromItem(Item item) => new()
+    {
+        Name = item.Name,
+        SKU = item.SKU,
+        Brand = item.Brand,
+        ShortDescription = item.ShortDescription,
+        FullDescription = item.FullDescription,
+        Category = item.Category,
+        Subcategory = item.Subcategory,
+        Condition = item.Condition,
+        Price = item.Price,
+        Stock = item.Stock,
+        WeightGrams = item.WeightGrams,
+        LengthCm = item.LengthCm,
+        WidthCm = item.WidthCm,
+        HeightCm = item.HeightCm,
+        Attributes = item.Attributes
+            .OrderBy(a => a.Name)
+            .Select(a => new AttributeInput { Name = a.Name, Value = a.Value })
+            .ToList(),
+        Variants = item.Variants
+            .OrderBy(v => v.SKU)
+            .Select(v => new VariantInput
+            {
+                SKU = v.SKU,
+                Size = v.Size,
+                Colour = v.Colour,
+                Model = v.Model,
+                Material = v.Material,
+                Price = v.Price,
+                Stock = v.Stock,
+                IsActive = v.IsActive
+            })
+            .ToList()
+    };
 }
 
 public interface IProductService
 {
     Task<List<Item>> GetMyProductsAsync(string userId);
+    Task<List<Item>> GetShopProductsAsync(string adminId, int shopId);
     Task<Item?> GetForEditAsync(string userId, int itemId);
     Task<ProductResult> CreateAsync(string userId, int shopId, ProductInput input);
     Task<ProductResult> UpdateAsync(string userId, int itemId, ProductInput input);
@@ -119,6 +158,20 @@ public sealed class ProductService : IProductService
             .ToListAsync();
     }
 
+    // Administrator view of one shop's catalogue (all statuses).
+    public async Task<List<Item>> GetShopProductsAsync(string adminId, int shopId)
+    {
+        if (shopId <= 0 || await AdminAsync(adminId) is null)
+            return new();
+
+        return await _db.Items
+            .AsNoTracking()
+            .Where(i => i.ShopId == shopId)
+            .OrderBy(i => i.Name)
+            .Take(1000)
+            .ToListAsync();
+    }
+
     public async Task<Item?> GetForEditAsync(string userId, int itemId)
     {
         var user = await CurrentAsync(userId);
@@ -173,11 +226,14 @@ public sealed class ProductService : IProductService
         if (await DuplicateAsync(shopId, 0, input) is { } duplicate)
             return Fail(duplicate);
 
-        var item = new Item { ShopId = shopId, Status = ProductStatus.Draft };
+        // Administrators are the approvers, so their products start Active.
+        var isAdmin = await _users.IsInRoleAsync(user, AppRoles.Admin);
+        var item = new Item { ShopId = shopId, Status = isAdmin ? ProductStatus.Active : ProductStatus.Draft };
         Apply(item, input);
         _db.Items.Add(item);
 
-        return await TrySaveAsync(item, "Product created as a draft.", "create the product");
+        return await TrySaveAsync(item,
+            isAdmin ? "Product created." : "Product created as a draft.", "create the product");
     }
 
     public async Task<ProductResult> UpdateAsync(string userId, int itemId, ProductInput input)
@@ -195,10 +251,11 @@ public sealed class ProductService : IProductService
         if (await DuplicateAsync(item.ShopId, item.Id, input) is { } duplicate)
             return Fail(duplicate);
 
-        // Any variant the shopkeeper dropped from the form that still has order
-        // or sales history must not be deleted (it would fail on the Orders/Sales
-        // foreign key). Keep it, but force it inactive instead.
+        // Variants dropped from the form but with order/sales history are kept inactive.
         await PreserveVariantsWithHistoryAsync(item, input);
+
+        // Decided before Apply() so the comparison sees the old values.
+        var review = await AdminAsync(userId) is null && NeedsReview(item, input);
 
         Apply(item, input);
 
@@ -209,7 +266,34 @@ public sealed class ProductService : IProductService
             item.RejectionReason = null;
         }
 
-        return await TrySaveAsync(item, "Product saved.", "save the product");
+        if (review)
+            item.Status = ProductStatus.PendingApproval;
+
+        return await TrySaveAsync(item,
+            review ? "Product saved and sent for re-approval." : "Product saved.",
+            "save the product");
+    }
+
+    // Price, stock, delivery data and specifications stay freely editable.
+    // Anything customers rely on to identify the product needs a new review.
+    private static bool NeedsReview(Item item, ProductInput p)
+    {
+        if (item.Status != ProductStatus.Active)
+            return false;
+
+        if (item.Name != p.Name || item.Brand != p.Brand || item.Category != p.Category ||
+            item.Subcategory != p.Subcategory || item.ShortDescription != p.ShortDescription ||
+            item.FullDescription != p.FullDescription || item.Condition != p.Condition)
+            return true;
+
+        var before = item.Variants
+            .Select(v => (v.SKU.ToUpperInvariant(), v.Size, v.Colour, v.Model, v.Material))
+            .ToHashSet();
+        var after = p.Variants
+            .Select(v => (v.SKU.ToUpperInvariant(), v.Size, v.Colour, v.Model, v.Material))
+            .ToHashSet();
+
+        return !before.SetEquals(after);
     }
 
     // Re-adds (as inactive) any existing variant that the input no longer
@@ -274,17 +358,21 @@ public sealed class ProductService : IProductService
                 "archive the product");
         }
 
-        var imageIds = await _db.ProductImages
+        var paths = await _db.ProductImages
             .Where(i => i.ItemId == item.Id)
-            .Select(i => i.Id)
+            .Select(i => new { i.FilePath, i.ThumbnailPath })
             .ToListAsync();
 
-        foreach (var imageId in imageIds)
-            await _images.DeleteAsync(imageId);
-
-        // Variants and attributes are removed by the cascade.
+        // One SaveChanges is one transaction: the product, its variants, attributes
+        // and image rows go together (cascade), or not at all.
         _db.Items.Remove(item);
-        return await TrySaveAsync(item, "Product deleted.", "delete the product");
+        var result = await TrySaveAsync(item, "Product deleted.", "delete the product");
+
+        // Files are removed only after the database change is committed.
+        if (result.Ok)
+            _images.DeleteFiles(paths.SelectMany(p => new[] { p.FilePath, p.ThumbnailPath }));
+
+        return result;
     }
 
     // ---- Status changes (shopkeeper) ------------------------------------
@@ -321,9 +409,11 @@ public sealed class ProductService : IProductService
         var (item, denied) = await LoadAsync(userId, itemId);
         if (item is null)
             return denied!;
+        if (item.Status == ProductStatus.Archived)
+            return Fail("Reactivate the product before changing its images.");
 
         var result = await _images.SaveAsync(item.Id, content);
-        return new(result.Ok, result.Message);
+        return await AfterImageChangeAsync(userId, item, new(result.Ok, result.Message));
     }
 
     public async Task<ProductResult> DeleteImageAsync(string userId, int imageId)
@@ -339,10 +429,13 @@ public sealed class ProductService : IProductService
         var (item, denied) = await LoadAsync(userId, itemId.Value);
         if (item is null)
             return denied!;
+        if (item.Status == ProductStatus.Archived)
+            return Fail("Reactivate the product before changing its images.");
 
-        return await _images.DeleteAsync(imageId)
-            ? new(true, "Image removed.")
+        var result = await _images.DeleteAsync(imageId)
+            ? new ProductResult(true, "Image removed.")
             : Fail("Unable to remove the image.");
+        return await AfterImageChangeAsync(userId, item, result);
     }
 
     public async Task<ProductResult> SetPrimaryImageAsync(string userId, int itemId, int imageId)
@@ -350,10 +443,26 @@ public sealed class ProductService : IProductService
         var (item, denied) = await LoadAsync(userId, itemId);
         if (item is null)
             return denied!;
+        if (item.Status == ProductStatus.Archived)
+            return Fail("Reactivate the product before changing its images.");
 
-        return await _images.SetPrimaryAsync(item.Id, imageId)
-            ? new(true, "Primary image updated.")
+        var result = await _images.SetPrimaryAsync(item.Id, imageId)
+            ? new ProductResult(true, "Primary image updated.")
             : Fail("Unable to set the primary image.");
+        return await AfterImageChangeAsync(userId, item, result);
+    }
+
+    // Image changes on a live product by a shopkeeper send it back for review.
+    private async Task<ProductResult> AfterImageChangeAsync(string userId, Item item, ProductResult result)
+    {
+        if (!result.Ok || item.Status != ProductStatus.Active || await AdminAsync(userId) is not null)
+            return result;
+
+        item.Status = ProductStatus.PendingApproval;
+        item.RejectionReason = null;
+        var saved = await TrySaveAsync(item, result.Message + " The product was sent for re-approval.",
+            "update the product");
+        return saved.Ok ? saved : result;
     }
 
     // ---- Admin approval --------------------------------------------------

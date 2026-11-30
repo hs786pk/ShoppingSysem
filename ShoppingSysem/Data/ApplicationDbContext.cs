@@ -117,9 +117,14 @@ namespace ShoppingSysem.Data
                     .WithMany(i => i.Images)
                     .HasForeignKey(p => p.ItemId)
                     .OnDelete(DeleteBehavior.Cascade);
-                e.HasIndex(p => p.ItemId);
+                // At most one primary image per product.
+                e.HasIndex(p => p.ItemId).IsUnique().HasFilter("[IsPrimary] = 1");
+                // Unique slot per product; the check caps slots at MaxImagesPerProduct.
+                e.HasIndex(p => new { p.ItemId, p.SortOrder }).IsUnique();
+                e.ToTable(t => t.HasCheckConstraint(
+                    "CK_ProductImages_SortOrder",
+                    $"[SortOrder] >= 0 AND [SortOrder] < {ProductLimits.MaxImagesPerProduct}"));
             });
-
             builder.Entity<Shop>(e =>
             {
                 e.Property(s => s.Name).HasMaxLength(ValidationLimits.ShopNameMaxLength);

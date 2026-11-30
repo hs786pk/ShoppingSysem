@@ -18,18 +18,20 @@ public interface IProductImageService
     Task<ImageResult> SaveAsync(int itemId, Stream content, CancellationToken ct = default);
     Task<bool> DeleteAsync(int imageId);
     Task<bool> SetPrimaryAsync(int itemId, int imageId);
+    void DeleteFiles(IEnumerable<string> relativePaths);
 }
 
 /// <summary>
 /// Validates, re-encodes and stores product images. It performs no authorization;
 /// callers (ProductService) must verify shop ownership first.
+/// The database enforces the rules (one primary, unique slot 0..9 per product), so
+/// they also hold across several server instances. The in-process lock only avoids
+/// pointless conflicts between requests on the same server.
 /// </summary>
 public sealed class ProductImageService : IProductImageService
 {
     public const string RequestPath = "/product-images";
 
-    // Service instances are per-scope, so the lock must be static. It serializes
-    // image changes per product (count check, primary flag, sort order).
     private static readonly ConcurrentDictionary<int, SemaphoreSlim> ItemLocks = new();
 
     private readonly ApplicationDbContext _db;
@@ -92,9 +94,18 @@ public sealed class ProductImageService : IProductImageService
         if (!await _db.Items.AnyAsync(i => i.Id == itemId, ct))
             return new(false, "Product not found.");
 
-        var count = await _db.ProductImages.CountAsync(i => i.ItemId == itemId, ct);
-        if (count >= ProductLimits.MaxImagesPerProduct)
+        var taken = await _db.ProductImages
+            .AsNoTracking()
+            .Where(i => i.ItemId == itemId)
+            .Select(i => new { i.SortOrder, i.IsPrimary })
+            .ToListAsync(ct);
+
+        if (taken.Count >= ProductLimits.MaxImagesPerProduct)
             return new(false, $"A product can have at most {ProductLimits.MaxImagesPerProduct} images.");
+
+        // First free slot, so deleting and re-uploading never collides.
+        var slot = Enumerable.Range(0, ProductLimits.MaxImagesPerProduct)
+            .First(n => taken.All(t => t.SortOrder != n));
 
         // Hard size cap while reading; the reported length is never trusted.
         using var buffer = new MemoryStream();
@@ -177,7 +188,7 @@ public sealed class ProductImageService : IProductImageService
         }
         catch (Exception ex) when (IsImageError(ex) || ex is IOException)
         {
-            DeleteFiles(relMain, relThumb);
+            DeleteFiles(new[] { relMain, relThumb });
             _logger.LogWarning(ex, "Image processing failed for item {ItemId}.", itemId);
             return new(false, "The image could not be processed.");
         }
@@ -191,8 +202,8 @@ public sealed class ProductImageService : IProductImageService
             SizeBytes = size,
             Width = width,
             Height = height,
-            IsPrimary = count == 0,
-            SortOrder = count
+            IsPrimary = !taken.Any(t => t.IsPrimary),
+            SortOrder = slot
         };
 
         _db.ProductImages.Add(entity);
@@ -202,8 +213,9 @@ public sealed class ProductImageService : IProductImageService
         }
         catch (DbUpdateException ex)
         {
+            // Includes losing a race on another server (unique slot / primary index).
             _db.ChangeTracker.Clear();
-            DeleteFiles(relMain, relThumb);
+            DeleteFiles(new[] { relMain, relThumb });
             _logger.LogError(ex, "Failed to save image metadata for item {ItemId}.", itemId);
             return new(false, "Unable to save the image. Please try again.");
         }
@@ -213,53 +225,65 @@ public sealed class ProductImageService : IProductImageService
 
     private async Task<bool> DeleteCoreAsync(int imageId)
     {
-        var image = await _db.ProductImages.FirstOrDefaultAsync(i => i.Id == imageId);
+        var image = await _db.ProductImages.AsNoTracking().FirstOrDefaultAsync(i => i.Id == imageId);
         if (image is null)
             return false;
 
-        _db.ProductImages.Remove(image);
-
-        // Keep one primary image whenever images remain.
-        if (image.IsPrimary)
-        {
-            var next = await _db.ProductImages
-                .Where(i => i.ItemId == image.ItemId && i.Id != imageId)
-                .OrderBy(i => i.SortOrder)
-                .FirstOrDefaultAsync();
-            if (next is not null)
-                next.IsPrimary = true;
-        }
-
         try
         {
-            await _db.SaveChangesAsync();
+            await using var tx = await _db.Database.BeginTransactionAsync();
+
+            await _db.ProductImages.Where(i => i.Id == imageId).ExecuteDeleteAsync();
+
+            // Promote after the delete so two primaries never exist at once.
+            if (image.IsPrimary)
+            {
+                var nextId = await _db.ProductImages
+                    .Where(i => i.ItemId == image.ItemId)
+                    .OrderBy(i => i.SortOrder)
+                    .Select(i => (int?)i.Id)
+                    .FirstOrDefaultAsync();
+
+                if (nextId is not null)
+                    await _db.ProductImages.Where(i => i.Id == nextId)
+                        .ExecuteUpdateAsync(s => s.SetProperty(i => i.IsPrimary, true));
+            }
+
+            await tx.CommitAsync();
         }
-        catch (DbUpdateException ex)
+        catch (Exception ex) when (ex is DbUpdateException or System.Data.Common.DbException)
         {
             _db.ChangeTracker.Clear();
             _logger.LogError(ex, "Failed to delete image {ImageId}.", imageId);
             return false;
         }
 
-        DeleteFiles(image.FilePath, image.ThumbnailPath);
+        // Files go only after the database change is committed.
+        DeleteFiles(new[] { image.FilePath, image.ThumbnailPath });
         return true;
     }
 
     private async Task<bool> SetPrimaryCoreAsync(int itemId, int imageId)
     {
-        var images = await _db.ProductImages.Where(i => i.ItemId == itemId).ToListAsync();
-        if (!images.Any(i => i.Id == imageId))
+        if (!await _db.ProductImages.AnyAsync(i => i.Id == imageId && i.ItemId == itemId))
             return false;
-
-        foreach (var image in images)
-            image.IsPrimary = image.Id == imageId;
 
         try
         {
-            await _db.SaveChangesAsync();
+            await using var tx = await _db.Database.BeginTransactionAsync();
+
+            // Clear first, then set, so the one-primary index is never violated.
+            await _db.ProductImages
+                .Where(i => i.ItemId == itemId && i.IsPrimary && i.Id != imageId)
+                .ExecuteUpdateAsync(s => s.SetProperty(i => i.IsPrimary, false));
+            await _db.ProductImages
+                .Where(i => i.Id == imageId)
+                .ExecuteUpdateAsync(s => s.SetProperty(i => i.IsPrimary, true));
+
+            await tx.CommitAsync();
             return true;
         }
-        catch (DbUpdateException ex)
+        catch (Exception ex) when (ex is DbUpdateException or System.Data.Common.DbException)
         {
             _db.ChangeTracker.Clear();
             _logger.LogError(ex, "Failed to set primary image {ImageId}.", imageId);
@@ -282,7 +306,9 @@ public sealed class ProductImageService : IProductImageService
         return full;
     }
 
-    private void DeleteFiles(params string[] relativePaths)
+    // Best effort. A failure leaves an orphan file and a warning in the log
+    // (search for "Could not delete image file") so it can be cleaned up later.
+    public void DeleteFiles(IEnumerable<string> relativePaths)
     {
         foreach (var path in relativePaths)
         {

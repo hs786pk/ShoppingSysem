@@ -501,9 +501,17 @@ namespace ShoppingSysem.Migrations
 
                     b.HasKey("Id");
 
-                    b.HasIndex("ItemId");
+                    b.HasIndex("ItemId")
+                        .IsUnique()
+                        .HasFilter("[IsPrimary] = 1");
 
-                    b.ToTable("ProductImages");
+                    b.HasIndex("ItemId", "SortOrder")
+                        .IsUnique();
+
+                    b.ToTable("ProductImages", t =>
+                        {
+                            t.HasCheckConstraint("CK_ProductImages_SortOrder", "[SortOrder] >= 0 AND [SortOrder] < 10");
+                        });
                 });
 
             modelBuilder.Entity("ShoppingSysem.Models.ProductVariant", b =>

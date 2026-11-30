@@ -1,6 +1,5 @@
 ﻿@page "/admin/items"
 @attribute [Authorize(Roles = AppRoles.Admin)]
-@using Microsoft.EntityFrameworkCore
 @using ShoppingSysem.Models
 @inject ApplicationDbContext DbContext
 @rendermode InteractiveServer
@@ -19,6 +18,15 @@
         }
     </select>
 </div>
+
+@if (errorMessage is not null)
+{
+    <p style="color:red">@errorMessage</p>
+}
+@if (successMessage is not null)
+{
+    <p style="color:green">@successMessage</p>
+}
 
 @if (selectedShopId != 0)
 {
@@ -41,16 +49,12 @@
         <button class="btn btn-primary" @onclick="AddItem">Add Item</button>
     </div>
 
-    @if (errorMessage is not null)
-    {
-        <p style="color:red">@errorMessage</p>
-    }
-
     <table class="table">
         <thead>
             <tr>
                 <th>Id</th>
                 <th>Product title</th>
+                <th>Status</th>
                 <th>SKU</th>
                 <th>Brand</th>
                 <th>Descriptions</th>
@@ -66,15 +70,12 @@
                 <tr>
                     <td>@item.Id</td>
                     <td>@item.Name</td>
+                    <td>@item.Status</td>
                     <td><input @bind="item.SKU" class="form-control" style="width:130px;" /></td>
                     <td><input @bind="item.Brand" class="form-control" style="width:130px;" /></td>
                     <td style="min-width:240px;"><input @bind="item.ShortDescription" placeholder="Short description" class="form-control mb-1" /><textarea @bind="item.FullDescription" placeholder="Full description" class="form-control" rows="2"></textarea></td>
-                    <td>
-                        <input @bind="item.Price" class="form-control" style="width:100px;" />
-                    </td>
-                    <td>
-                        <input @bind="item.Stock" class="form-control" style="width:80px;" />
-                    </td>
+                    <td><input @bind="item.Price" class="form-control" style="width:100px;" /></td>
+                    <td><input @bind="item.Stock" class="form-control" style="width:80px;" /></td>
                     <td>
                         <div style="min-width:150px;"><input @bind="item.Category" list="category-list" placeholder="Category" class="form-control mb-1" /><input @bind="item.Subcategory" placeholder="Subcategory" class="form-control" /></div>
                     </td>
@@ -84,7 +85,7 @@
 
                             @if (pendingDeleteItemId == item.Id)
                             {
-                                <button class="btn btn-sm btn-danger" @onclick="() => ConfirmDeleteItem(item)">Yes, delete</button>
+                                <button class="btn btn-sm btn-danger" @onclick="() => ConfirmDeleteItem(item.Id)">Yes, delete</button>
                                 <button class="btn btn-sm btn-secondary" @onclick="CancelDeleteItem">Cancel</button>
                             }
                             else

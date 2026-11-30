@@ -18,12 +18,13 @@ namespace ShoppingSysem.Data.Migrations
                 nullable: false,
                 defaultValue: 1);
 
+            // Existing rows get the current UTC time instead of year 0001.
             migrationBuilder.AddColumn<DateTime>(
                 name: "CreatedAt",
                 table: "Items",
                 type: "datetime2",
                 nullable: false,
-                defaultValue: new DateTime(1, 1, 1, 0, 0, 0, 0, DateTimeKind.Unspecified));
+                defaultValueSql: "SYSUTCDATETIME()");
 
             migrationBuilder.AddColumn<decimal>(
                 name: "HeightCm",
@@ -60,7 +61,7 @@ namespace ShoppingSysem.Data.Migrations
                 table: "Items",
                 type: "datetime2",
                 nullable: false,
-                defaultValue: new DateTime(1, 1, 1, 0, 0, 0, 0, DateTimeKind.Unspecified));
+                defaultValueSql: "SYSUTCDATETIME()");
 
             migrationBuilder.AddColumn<int>(
                 name: "WeightGrams",
