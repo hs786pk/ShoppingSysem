@@ -9,6 +9,7 @@ using SixLabors.ImageSharp.Formats.Webp;
 using SixLabors.ImageSharp.Processing;
 using static System.Net.Mime.MediaTypeNames;
 using Image = SixLabors.ImageSharp.Image;
+using SixLabors.ImageSharp.Formats;
 namespace ShoppingSysem.Services;
 
 public sealed record ImageResult(bool Ok, string Message, ProductImage? Image = null);
@@ -81,20 +82,23 @@ public sealed class ProductImageService : IProductImageService
             return new(false, "The image file is empty.");
 
         // Format and size are read from the file contents, not the name or MIME type.
+        // Format and size are read from the file contents, not the name or MIME type.
         buffer.Position = 0;
-        ImageInfo info;
+        IImageInfo info;
+        IImageFormat format;
         try
         {
-            info = await Image.IdentifyAsync(buffer, ct);
+            var identified = await Image.IdentifyWithFormatAsync(buffer, ct);
+            info = identified.ImageInfo;
+            format = identified.Format;
         }
         catch (Exception ex) when (IsImageError(ex))
         {
             return new(false, "That file is not a valid image.");
         }
 
-        if (info.Metadata.DecodedImageFormat is not (JpegFormat or PngFormat or WebpFormat))
+        if (format is not (JpegFormat or PngFormat or WebpFormat))
             return new(false, "Only JPEG, PNG and WebP images are allowed.");
-
         if (info.Width < ValidationLimits.MinImageDimension ||
             info.Height < ValidationLimits.MinImageDimension ||
             info.Width > ValidationLimits.MaxImageDimension ||
