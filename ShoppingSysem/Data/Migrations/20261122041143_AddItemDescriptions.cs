@@ -10,9 +10,12 @@ namespace ShoppingSysem.Data.Migrations
         /// <inheritdoc />
         protected override void Up(MigrationBuilder migrationBuilder)
         {
-            migrationBuilder.DropColumn(
-                name: "Description",
-                table: "Items");
+            // Description only exists on databases that already ran the later
+            // AddItemDescription migration, so the drop must be conditional.
+            migrationBuilder.Sql("""
+                IF COL_LENGTH(N'Items', N'Description') IS NOT NULL
+                    ALTER TABLE [Items] DROP COLUMN [Description];
+                """);
 
             migrationBuilder.AddColumn<string>(
                 name: "FullDescription",

@@ -1,15 +1,14 @@
-﻿using Microsoft.AspNetCore.WebUtilities;
+﻿using System.Collections.Concurrent;
 using Microsoft.EntityFrameworkCore;
 using ShoppingSysem.Data;
 using ShoppingSysem.Models;
 using SixLabors.ImageSharp;
+using SixLabors.ImageSharp.Formats;
 using SixLabors.ImageSharp.Formats.Jpeg;
 using SixLabors.ImageSharp.Formats.Png;
 using SixLabors.ImageSharp.Formats.Webp;
 using SixLabors.ImageSharp.Processing;
-using static System.Net.Mime.MediaTypeNames;
-using Image = SixLabors.ImageSharp.Image;
-using SixLabors.ImageSharp.Formats;
+
 namespace ShoppingSysem.Services;
 
 public sealed record ImageResult(bool Ok, string Message, ProductImage? Image = null);
@@ -28,6 +27,10 @@ public interface IProductImageService
 public sealed class ProductImageService : IProductImageService
 {
     public const string RequestPath = "/product-images";
+
+    // Service instances are per-scope, so the lock must be static. It serializes
+    // image changes per product (count check, primary flag, sort order).
+    private static readonly ConcurrentDictionary<int, SemaphoreSlim> ItemLocks = new();
 
     private readonly ApplicationDbContext _db;
     private readonly ILogger<ProductImageService> _logger;
@@ -58,7 +61,33 @@ public sealed class ProductImageService : IProductImageService
 
     public static string UrlFor(string relativePath) => $"{RequestPath}/{relativePath}";
 
-    public async Task<ImageResult> SaveAsync(int itemId, Stream content, CancellationToken ct = default)
+    private static async Task<T> WithLockAsync<T>(int itemId, Func<Task<T>> action, CancellationToken ct = default)
+    {
+        var gate = ItemLocks.GetOrAdd(itemId, _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(ct);
+        try { return await action(); }
+        finally { gate.Release(); }
+    }
+
+    public Task<ImageResult> SaveAsync(int itemId, Stream content, CancellationToken ct = default) =>
+        WithLockAsync(itemId, () => SaveCoreAsync(itemId, content, ct), ct);
+
+    public async Task<bool> DeleteAsync(int imageId)
+    {
+        var itemId = await _db.ProductImages
+            .AsNoTracking()
+            .Where(i => i.Id == imageId)
+            .Select(i => (int?)i.ItemId)
+            .FirstOrDefaultAsync();
+
+        return itemId is not null &&
+               await WithLockAsync(itemId.Value, () => DeleteCoreAsync(imageId));
+    }
+
+    public Task<bool> SetPrimaryAsync(int itemId, int imageId) =>
+        WithLockAsync(itemId, () => SetPrimaryCoreAsync(itemId, imageId));
+
+    private async Task<ImageResult> SaveCoreAsync(int itemId, Stream content, CancellationToken ct)
     {
         if (!await _db.Items.AnyAsync(i => i.Id == itemId, ct))
             return new(false, "Product not found.");
@@ -81,7 +110,6 @@ public sealed class ProductImageService : IProductImageService
         if (buffer.Length == 0)
             return new(false, "The image file is empty.");
 
-        // Format and size are read from the file contents, not the name or MIME type.
         // Format and size are read from the file contents, not the name or MIME type.
         buffer.Position = 0;
         IImageInfo info;
@@ -183,7 +211,7 @@ public sealed class ProductImageService : IProductImageService
         return new(true, "Image uploaded.", entity);
     }
 
-    public async Task<bool> DeleteAsync(int imageId)
+    private async Task<bool> DeleteCoreAsync(int imageId)
     {
         var image = await _db.ProductImages.FirstOrDefaultAsync(i => i.Id == imageId);
         if (image is null)
@@ -217,7 +245,7 @@ public sealed class ProductImageService : IProductImageService
         return true;
     }
 
-    public async Task<bool> SetPrimaryAsync(int itemId, int imageId)
+    private async Task<bool> SetPrimaryCoreAsync(int itemId, int imageId)
     {
         var images = await _db.ProductImages.Where(i => i.ItemId == itemId).ToListAsync();
         if (!images.Any(i => i.Id == imageId))

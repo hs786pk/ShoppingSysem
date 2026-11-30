@@ -1,5 +1,4 @@
-﻿using System.Reflection;
-using System.Text.RegularExpressions;
+﻿using System.Text.RegularExpressions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using ShoppingSysem.Data;
@@ -34,7 +33,6 @@ public sealed class MigrationVerificationTests
             dir = dir.Parent;
         }
 
-        // Fallback: relative to the test project content root when running from source.
         var fromCwd = Path.GetFullPath(
             Path.Combine(Directory.GetCurrentDirectory(),
                 "..", "ShoppingSysem", "Data", "Migrations"));
@@ -60,7 +58,6 @@ public sealed class MigrationVerificationTests
         Assert.NotEmpty(files);
         Assert.Contains(files, f => f.Contains("AddPerformanceIndexesAndConstraints", StringComparison.Ordinal));
 
-        // Lexicographic order of the timestamp prefix must match chronological order.
         var timestamps = files
             .Select(f => f.Split('_', 2)[0])
             .ToList();
@@ -79,10 +76,13 @@ public sealed class MigrationVerificationTests
 
         // Items
         Assert.Contains("b.HasIndex(\"ShopId\", \"Name\")", text);
+        Assert.Contains("b.HasIndex(\"ShopId\", \"SKU\")", text);
         Assert.Contains("b.HasIndex(\"Category\")", text);
         Assert.Contains("b.HasIndex(\"Name\")", text);
-        Assert.Contains("b.Property<string>(\"Description\")", text);
-        Assert.Contains(".HasMaxLength(1000)", text);
+        Assert.Contains("b.Property<string>(\"ShortDescription\")", text);
+        Assert.Contains("b.Property<string>(\"FullDescription\")", text);
+        Assert.DoesNotContain("b.Property<string>(\"Description\")", text);
+        Assert.Contains(".HasMaxLength(300)", text);
 
         // Orders
         Assert.Contains("b.HasIndex(\"CustomerId\", \"OrderedAt\")", text);
@@ -153,13 +153,10 @@ public sealed class MigrationVerificationTests
     [Fact]
     public async Task Sqlite_EnsureCreated_matches_runtime_model()
     {
-        // Unit-test databases use EnsureCreated; this confirms the current model
-        // still builds a usable schema for in-memory-style SQLite tests.
         using var db = new TestDb();
         await db.QueryAsync(async ctx =>
         {
             Assert.True(await ctx.Database.CanConnectAsync());
-            // Touch core sets so mapping errors surface immediately.
             _ = await ctx.Shops.CountAsync();
             _ = await ctx.Items.CountAsync();
             _ = await ctx.Orders.CountAsync();
@@ -176,10 +173,7 @@ public sealed class MigrationVerificationTests
             SqlServerTestDatabase.ConnectionStringVariable);
 
         if (string.IsNullOrWhiteSpace(cs))
-        {
-            // Optional integration gate — same pattern as concurrency tests.
             return;
-        }
 
         var databaseName = "ShopMigrateVerify_" + Guid.NewGuid().ToString("N");
         var builder = new Microsoft.Data.SqlClient.SqlConnectionStringBuilder(cs)
