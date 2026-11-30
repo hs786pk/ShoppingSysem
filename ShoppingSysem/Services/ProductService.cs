@@ -226,14 +226,13 @@ public sealed class ProductService : IProductService
         if (await DuplicateAsync(shopId, 0, input) is { } duplicate)
             return Fail(duplicate);
 
-        // Administrators are the approvers, so their products start Active.
-        var isAdmin = await _users.IsInRoleAsync(user, AppRoles.Admin);
-        var item = new Item { ShopId = shopId, Status = isAdmin ? ProductStatus.Active : ProductStatus.Draft };
+        // Every product, including admin-created ones, starts as a draft and goes
+        // through the same submission checks (description and image).
+        var item = new Item { ShopId = shopId, Status = ProductStatus.Draft };
         Apply(item, input);
         _db.Items.Add(item);
 
-        return await TrySaveAsync(item,
-            isAdmin ? "Product created." : "Product created as a draft.", "create the product");
+        return await TrySaveAsync(item, "Product created as a draft.", "create the product");
     }
 
     public async Task<ProductResult> UpdateAsync(string userId, int itemId, ProductInput input)
@@ -412,8 +411,11 @@ public sealed class ProductService : IProductService
         if (item.Status == ProductStatus.Archived)
             return Fail("Reactivate the product before changing its images.");
 
-        var result = await _images.SaveAsync(item.Id, content);
-        return await AfterImageChangeAsync(userId, item, new(result.Ok, result.Message));
+        return await ChangeImagesAsync(userId, item, async () =>
+        {
+            var result = await _images.SaveAsync(item.Id, content);
+            return new ProductResult(result.Ok, result.Message);
+        });
     }
 
     public async Task<ProductResult> DeleteImageAsync(string userId, int imageId)
@@ -432,10 +434,10 @@ public sealed class ProductService : IProductService
         if (item.Status == ProductStatus.Archived)
             return Fail("Reactivate the product before changing its images.");
 
-        var result = await _images.DeleteAsync(imageId)
-            ? new ProductResult(true, "Image removed.")
-            : Fail("Unable to remove the image.");
-        return await AfterImageChangeAsync(userId, item, result);
+        return await ChangeImagesAsync(userId, item, async () =>
+            await _images.DeleteAsync(imageId)
+                ? new ProductResult(true, "Image removed.")
+                : Fail("Unable to remove the image."));
     }
 
     public async Task<ProductResult> SetPrimaryImageAsync(string userId, int itemId, int imageId)
@@ -446,25 +448,40 @@ public sealed class ProductService : IProductService
         if (item.Status == ProductStatus.Archived)
             return Fail("Reactivate the product before changing its images.");
 
-        var result = await _images.SetPrimaryAsync(item.Id, imageId)
-            ? new ProductResult(true, "Primary image updated.")
-            : Fail("Unable to set the primary image.");
-        return await AfterImageChangeAsync(userId, item, result);
+        return await ChangeImagesAsync(userId, item, async () =>
+            await _images.SetPrimaryAsync(item.Id, imageId)
+                ? new ProductResult(true, "Primary image updated.")
+                : Fail("Unable to set the primary image."));
     }
-
     // Image changes on a live product by a shopkeeper send it back for review.
-    private async Task<ProductResult> AfterImageChangeAsync(string userId, Item item, ProductResult result)
+    // A shopkeeper changing images on a live product sends it back for review.
+    // The status is saved BEFORE the image changes, so a failed save stops the
+    // change instead of leaving an Active product with unreviewed images.
+    private async Task<ProductResult> ChangeImagesAsync(
+        string userId, Item item, Func<Task<ProductResult>> change)
     {
-        if (!result.Ok || item.Status != ProductStatus.Active || await AdminAsync(userId) is not null)
-            return result;
+        var review = item.Status == ProductStatus.Active && await AdminAsync(userId) is null;
 
-        item.Status = ProductStatus.PendingApproval;
-        item.RejectionReason = null;
-        var saved = await TrySaveAsync(item, result.Message + " The product was sent for re-approval.",
-            "update the product");
-        return saved.Ok ? saved : result;
+        if (review)
+        {
+            item.Status = ProductStatus.PendingApproval;
+            item.RejectionReason = null;
+            if (!(await TrySaveAsync(item, "", "send the product for re-approval")).Ok)
+                return Fail("The product could not be sent for re-approval, so the image was not changed. Please try again.");
+        }
+
+        var result = await change();
+
+        // Nothing changed, so give the product its live status back.
+        if (!result.Ok && review)
+            await _db.Items
+                .Where(i => i.Id == item.Id && i.Status == ProductStatus.PendingApproval)
+                .ExecuteUpdateAsync(s => s.SetProperty(i => i.Status, ProductStatus.Active));
+
+        return result.Ok && review
+            ? new ProductResult(true, result.Message + " The product was sent for re-approval.")
+            : result;
     }
-
     // ---- Admin approval --------------------------------------------------
 
     public Task<ProductResult> ApproveAsync(string adminId, int itemId) =>

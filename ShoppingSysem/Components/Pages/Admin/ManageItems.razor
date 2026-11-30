@@ -99,6 +99,11 @@
                                     </svg>
                                 </button>
                             }
+                            <a class="btn btn-sm btn-secondary" href="/shopkeeper/products/@item.Id">Images</a>
+                            @if (item.Status is ProductStatus.Draft or ProductStatus.Rejected)
+                            {
+                                <button class="btn btn-sm btn-primary" @onclick="() => SubmitItem(item.Id)">Submit</button>
+                            }
                         </div>
                     </td>
                 </tr>

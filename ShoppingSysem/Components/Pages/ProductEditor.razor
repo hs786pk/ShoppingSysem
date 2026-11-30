@@ -1,6 +1,6 @@
 ﻿@page "/shopkeeper/products/new"
 @page "/shopkeeper/products/{Id:int}"
-@attribute [Authorize(Roles = AppRoles.Shopkeeper)]
+@attribute [Authorize(Roles = $"{AppRoles.Shopkeeper},{AppRoles.Admin}")]
 @rendermode InteractiveServer
 @using ShoppingSysem.Models
 

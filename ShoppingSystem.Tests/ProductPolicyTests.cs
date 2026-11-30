@@ -94,4 +94,23 @@ public sealed class ProductPolicyTests : IDisposable
         Assert.False(await _kit.ItemExistsAsync(id));
         Assert.Empty(Directory.GetFiles(dir));
     }
+
+    [Fact]
+    public async Task Admin_created_products_start_as_drafts_and_need_an_image_to_submit()
+    {
+        var shop = await _kit.AddShopAsync("Main");
+        var admin = await _kit.NewUserAsync(AppRoles.Admin);
+
+        var id = await _kit.CreateProductAsync(admin, shop);
+        Assert.Equal(ProductStatus.Draft, await StatusAsync(id));
+
+        var noImage = await _kit.Do(admin, p => p.SubmitForApprovalAsync(admin, id));
+        Assert.False(noImage.Ok);
+        Assert.Contains("image", noImage.Message);
+
+        await _kit.AddImageRowAsync(id);
+        Assert.True((await _kit.Do(admin, p => p.SubmitForApprovalAsync(admin, id))).Ok);
+        Assert.True((await _kit.Do(admin, p => p.ApproveAsync(admin, id))).Ok);
+        Assert.Equal(ProductStatus.Active, await StatusAsync(id));
+    }
 }

@@ -133,6 +133,11 @@ namespace ShoppingSysem.Components.Pages.Admin
             await LoadItems();
             await LoadCategorySuggestions();
         }
+        async Task SubmitItem(int itemId)
+        {
+            Show(await Products.SubmitForApprovalAsync(adminId, itemId));
+            await LoadItems();
+        }
 
         void RequestDeleteItem(int itemId)
         {
